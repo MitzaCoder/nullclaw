@@ -48,6 +48,7 @@ pub const bootstrap = @import("bootstrap/root.zig");
 
 // Phase 3: Networking
 pub const gateway = @import("gateway.zig");
+pub const api = @import("api.zig");
 pub const channels = @import("channels/root.zig");
 pub const a2a = @import("a2a.zig");
 

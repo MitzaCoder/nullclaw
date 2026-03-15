@@ -33,6 +33,7 @@ const constantTimeEq = @import("security/pairing.zig").constantTimeEq;
 const channels = @import("channels/root.zig");
 const bus_mod = @import("bus.zig");
 const a2a = @import("a2a.zig");
+const api_mod = @import("api.zig");
 const thread_stacks = @import("thread_stacks.zig");
 const channel_adapters = @import("channel_adapters.zig");
 const ConversationContext = @import("agent/prompt.zig").ConversationContext;
@@ -2073,13 +2074,18 @@ fn readHttpRequest(allocator: std.mem.Allocator, stream: *std.net.Stream) ![]u8 
 }
 
 fn writeJsonResponse(stream: *std.net.Stream, status: []const u8, body: []const u8) void {
-    var resp_buf: [2048]u8 = undefined;
-    const resp = std.fmt.bufPrint(
-        &resp_buf,
-        "HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
-        .{ status, body.len, body },
+    // Write headers first (fixed-size buffer is fine for headers alone).
+    var hdr_buf: [512]u8 = undefined;
+    const hdr = std.fmt.bufPrint(
+        &hdr_buf,
+        "HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+        .{ status, body.len },
     ) catch return;
-    _ = stream.write(resp) catch {};
+    _ = stream.write(hdr) catch return;
+    // Write body separately — no size limit from the header buffer.
+    if (body.len > 0) {
+        _ = stream.write(body) catch {};
+    }
 }
 
 /// Process an incoming message by spawning `nullclaw agent -m "..."`.
@@ -3827,6 +3833,11 @@ pub fn run(allocator: std.mem.Allocator, host: []const u8, port: u16, config_ptr
             }
         }
 
+        // Memory runtime is initialized unconditionally so that REST API
+        // endpoints (/api/memory, /api/sessions) work in both standalone
+        // and daemon mode.
+        mem_rt = memory_mod.initRuntime(allocator, &cfg.memory, cfg.workspace_dir);
+
         // In daemon mode (`event_bus` is present), inbound processing is delegated to
         // the bus + channel runtime. However, A2A requires a synchronous session manager
         // for request-response JSON-RPC, so also init when A2A is enabled.
@@ -3850,8 +3861,6 @@ pub fn run(allocator: std.mem.Allocator, host: []const u8, port: u16, config_ptr
                 const provider_i: providers.Provider = bundle.provider();
                 const resolved_api_key = bundle.primaryApiKey();
 
-                // Optional memory backend.
-                mem_rt = memory_mod.initRuntime(allocator, &cfg.memory, cfg.workspace_dir);
                 const mem_opt: ?memory_mod.Memory = if (mem_rt) |rt| rt.memory else null;
 
                 bootstrap_provider_opt = bootstrap_mod.createProvider(
@@ -3976,6 +3985,14 @@ pub fn run(allocator: std.mem.Allocator, host: []const u8, port: u16, config_ptr
         };
         var close_conn = true;
         defer if (close_conn) conn.stream.close();
+
+        // In daemon mode the listener is non-blocking, but accepted
+        // connections must be blocking so that reads wait for data
+        // (otherwise `read` returns WouldBlock immediately).
+        if (daemon_mode) {
+            const flags = std.posix.fcntl(conn.stream.handle, std.posix.F.GETFL, 0) catch 0;
+            _ = std.posix.fcntl(conn.stream.handle, std.posix.F.SETFL, flags & ~@as(usize, @bitCast(@as(isize, @intCast(@as(u32, @bitCast(std.posix.O{ .NONBLOCK = true }))))))) catch {};
+        }
         configureRequestReadTimeout(&conn.stream);
 
         // Per-request arena — all request-scoped allocations freed in one shot
@@ -4236,6 +4253,73 @@ pub fn run(allocator: std.mem.Allocator, host: []const u8, port: u16, config_ptr
                     }
                 }
             },
+        } else if (std.mem.startsWith(u8, base_path, "/api/")) {
+            // ── REST API endpoints (/api/*) ──
+            const auth_header = extractHeader(raw, "Authorization");
+            const bearer = if (auth_header) |ah| extractBearerToken(ah) else null;
+            const pairing_guard = if (state.pairing_guard) |*guard| guard else null;
+            const mem_opt: ?memory_mod.Memory = if (mem_rt) |rt| rt.memory else null;
+            const store_opt: ?memory_mod.SessionStore = if (mem_rt) |rt| rt.session_store else null;
+
+            if (!isWebhookAuthorized(pairing_guard, bearer)) {
+                response_status = "401 Unauthorized";
+                response_body = "{\"error\":\"unauthorized\"}";
+            } else if (!state.rate_limiter.allowWebhook(state.allocator, "api")) {
+                response_status = "429 Too Many Requests";
+                response_body = "{\"error\":\"rate limited\"}";
+            } else if (std.mem.eql(u8, base_path, "/api/memory")) {
+                const query_string = if (std.mem.indexOfScalar(u8, target, '?')) |qi| target[qi + 1 ..] else null;
+                if (std.mem.eql(u8, method_str, "GET")) {
+                    const api_result = api_mod.handleMemoryList(req_allocator, mem_opt, query_string);
+                    response_status = api_result.status;
+                    response_body = api_result.body;
+                } else if (is_post) {
+                    const body = extractBody(raw);
+                    const api_result = api_mod.handleMemoryStore(req_allocator, mem_opt, body);
+                    response_status = api_result.status;
+                    response_body = api_result.body;
+                } else {
+                    response_status = "405 Method Not Allowed";
+                    response_body = "{\"error\":\"method not allowed\"}";
+                }
+            } else if (std.mem.startsWith(u8, base_path, "/api/memory/")) {
+                // DELETE /api/memory/:key
+                const key = base_path["/api/memory/".len..];
+                if (std.mem.eql(u8, method_str, "DELETE")) {
+                    const api_result = api_mod.handleMemoryDelete(req_allocator, mem_opt, key);
+                    response_status = api_result.status;
+                    response_body = api_result.body;
+                } else {
+                    response_status = "405 Method Not Allowed";
+                    response_body = "{\"error\":\"method not allowed\"}";
+                }
+            } else if (std.mem.eql(u8, base_path, "/api/sessions")) {
+                if (std.mem.eql(u8, method_str, "GET")) {
+                    const query_string = if (std.mem.indexOfScalar(u8, target, '?')) |qi| target[qi + 1 ..] else null;
+                    const api_result = api_mod.handleSessionsList(req_allocator, store_opt, query_string);
+                    response_status = api_result.status;
+                    response_body = api_result.body;
+                } else {
+                    response_status = "405 Method Not Allowed";
+                    response_body = "{\"error\":\"method not allowed\"}";
+                }
+            } else if (std.mem.endsWith(u8, base_path, "/messages") and std.mem.startsWith(u8, base_path, "/api/sessions/")) {
+                // GET /api/sessions/:id/messages
+                const after_prefix = base_path["/api/sessions/".len..];
+                const session_id = after_prefix[0 .. after_prefix.len - "/messages".len];
+                if (std.mem.eql(u8, method_str, "GET") and session_id.len > 0) {
+                    const query_string = if (std.mem.indexOfScalar(u8, target, '?')) |qi| target[qi + 1 ..] else null;
+                    const api_result = api_mod.handleSessionMessages(req_allocator, store_opt, session_id, query_string);
+                    response_status = api_result.status;
+                    response_body = api_result.body;
+                } else {
+                    response_status = "405 Method Not Allowed";
+                    response_body = "{\"error\":\"method not allowed\"}";
+                }
+            } else {
+                response_status = "404 Not Found";
+                response_body = "{\"error\":\"not found\"}";
+            }
         } else {
             response_status = "404 Not Found";
             response_body = "{\"error\":\"not found\"}";
@@ -6655,6 +6739,69 @@ test "jsonWrapChallenge produces valid JSON" {
     const result = try jsonWrapChallenge(std.testing.allocator, "abc123");
     defer std.testing.allocator.free(result);
     try std.testing.expectEqualStrings("{\"challenge\":\"abc123\"}", result);
+}
+
+fn testSocketPair() ![2]std.posix.fd_t {
+    var fds: [2]std.posix.fd_t = undefined;
+    const rc = std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds);
+    if (rc != 0) return error.SocketPairFailed;
+    return fds;
+}
+
+fn testReadAll(fd: std.posix.fd_t, buf: []u8) !usize {
+    var total: usize = 0;
+    while (total < buf.len) {
+        const n = std.posix.read(fd, buf[total..]) catch break;
+        if (n == 0) break;
+        total += n;
+    }
+    return total;
+}
+
+test "writeJsonResponse writes small body correctly" {
+    const fds = try testSocketPair();
+    defer std.posix.close(fds[0]);
+    var stream = std.net.Stream{ .handle = fds[1] };
+
+    writeJsonResponse(&stream, "200 OK", "{\"ok\":true}");
+    std.posix.close(fds[1]); // signal EOF
+
+    var buf: [1024]u8 = undefined;
+    const n = try testReadAll(fds[0], &buf);
+    const resp = buf[0..n];
+
+    try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, resp, "Content-Length: 11\r\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, resp, "{\"ok\":true}"));
+}
+
+test "writeJsonResponse writes body larger than 2048 bytes" {
+    const fds = try testSocketPair();
+    defer std.posix.close(fds[0]);
+    var stream = std.net.Stream{ .handle = fds[1] };
+
+    // Build a body larger than the old 2048-byte buffer limit.
+    var body_buf: [4096]u8 = undefined;
+    body_buf[0] = '{';
+    @memset(body_buf[1..4094], 'x');
+    body_buf[4094] = '}';
+    body_buf[4095] = 0;
+    const body = body_buf[0..4095];
+
+    writeJsonResponse(&stream, "200 OK", body);
+    std.posix.close(fds[1]); // signal EOF
+
+    var result: [8192]u8 = undefined;
+    const total = try testReadAll(fds[0], &result);
+    const resp = result[0..total];
+
+    // Must contain the full header with correct Content-Length.
+    try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, resp, "Content-Length: 4095\r\n") != null);
+    // Must contain the full body.
+    try std.testing.expect(std.mem.endsWith(u8, resp, body));
+    // Total length = headers + body.
+    try std.testing.expect(total > 4095);
 }
 
 test "jsonWrapChallenge escapes malicious challenge value" {
