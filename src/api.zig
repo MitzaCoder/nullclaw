@@ -42,16 +42,16 @@ pub fn handleMemoryList(
     const limit_raw = params.getInt("limit") orelse 50;
     const limit: usize = if (limit_raw > 0 and limit_raw <= 100) @intCast(limit_raw) else 50;
 
-    if (params.get("query")) |q| {
-        if (q.len > 0) {
-            return handleMemorySearch(allocator, m, q, limit);
-        }
-    }
-
     const category_opt: ?MemoryCategory = if (params.get("category")) |cat|
         if (cat.len > 0) MemoryCategory.fromString(cat) else null
     else
         null;
+
+    if (params.get("query")) |q| {
+        if (q.len > 0) {
+            return handleMemorySearch(allocator, m, q, limit, category_opt);
+        }
+    }
 
     const entries = m.list(allocator, category_opt, null) catch {
         return .{ .status = "500 Internal Server Error", .body = "{\"error\":\"failed to list memories\"}" };
@@ -61,11 +61,25 @@ pub fn handleMemoryList(
     return formatMemoryEntriesJson(allocator, entries, limit);
 }
 
-fn handleMemorySearch(allocator: std.mem.Allocator, mem: Memory, query: []const u8, limit: usize) ApiResult {
-    const entries = mem.recall(allocator, query, limit, null) catch {
+fn handleMemorySearch(allocator: std.mem.Allocator, mem: Memory, query: []const u8, limit: usize, category_filter: ?MemoryCategory) ApiResult {
+    // Fetch extra results when filtering by category, since recall
+    // doesn't support category natively and we filter after the fact.
+    const fetch_limit: usize = if (category_filter != null) limit * 3 else limit;
+    const entries = mem.recall(allocator, query, fetch_limit, null) catch {
         return .{ .status = "500 Internal Server Error", .body = "{\"error\":\"failed to search memories\"}" };
     };
     defer memory_mod.freeEntries(allocator, entries);
+
+    if (category_filter) |cat| {
+        var filtered: std.ArrayListUnmanaged(MemoryEntry) = .empty;
+        defer filtered.deinit(allocator);
+        for (entries) |entry| {
+            if (entry.category.eql(cat)) {
+                filtered.append(allocator, entry) catch return oomResult();
+            }
+        }
+        return formatMemoryEntriesJson(allocator, filtered.items, limit);
+    }
 
     return formatMemoryEntriesJson(allocator, entries, limit);
 }
@@ -419,6 +433,22 @@ test "handleMemoryList with query triggers search" {
 
     try std.testing.expectEqualStrings("200 OK", result.status);
     try std.testing.expect(std.mem.indexOf(u8, result.body, "user_lang") != null);
+}
+
+test "handleMemoryList with query and category filters both" {
+    var sqlite_mem = try memory_mod.SqliteMemory.init(std.testing.allocator, ":memory:");
+    defer sqlite_mem.deinit();
+    const mem = sqlite_mem.memory();
+
+    try mem.store("user_lang", "English is my language", .core, null);
+    try mem.store("daily_lang", "Practiced English today", .daily, null);
+
+    const result = handleMemoryList(std.testing.allocator, mem, "query=English&category=core");
+    defer std.testing.allocator.free(result.body);
+
+    try std.testing.expectEqualStrings("200 OK", result.status);
+    try std.testing.expect(std.mem.indexOf(u8, result.body, "user_lang") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.body, "daily_lang") == null);
 }
 
 test "handleMemoryStore returns 503 when memory not configured" {
