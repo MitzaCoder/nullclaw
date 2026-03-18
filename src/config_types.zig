@@ -603,6 +603,12 @@ pub const WebConfig = struct {
     relay_ui_token_ttl_secs: u32 = 86_400,
     /// Require E2E payload encryption for relay user_message events.
     relay_e2e_required: bool = false,
+    /// Stable session ID used as the delivery target for cron job notifications.
+    /// Push-based channels (Telegram, Signal, etc.) use permanent chat IDs, but
+    /// the web channel uses ephemeral client-generated session UUIDs. This field
+    /// provides a stable target so cron results reach the client (and ntfy_bridge)
+    /// regardless of which chat session originally created the job.
+    notification_session_id: []const u8 = "notifications",
 
     fn trimTrailingSlash(value: []const u8) []const u8 {
         if (value.len <= 1) return value;

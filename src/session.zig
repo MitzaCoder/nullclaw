@@ -1000,15 +1000,23 @@ pub const SessionManager = struct {
         tools: []const Tool,
         session_key: []const u8,
         conversation_context: ?ConversationContext,
+        config: *const Config,
     ) void {
         const channel = if (conversation_context) |ctx| (ctx.channel orelse parseChannelFromSessionKey(session_key)) else parseChannelFromSessionKey(session_key);
         const chat_id = parsePeerIdFromSessionKey(session_key);
         const account_id = if (conversation_context) |ctx| ctx.account_id else null;
 
+        // For the web channel, resolve the stable notification session ID
+        // from config so cron delivery survives session reconnects.
+        const notification_session_id: ?[]const u8 = if (channel != null and std.mem.eql(u8, channel.?, "web"))
+            if (config.channels.webPrimary()) |web_cfg| web_cfg.notification_session_id else null
+        else
+            null;
+
         for (tools) |tool| {
             if (std.mem.eql(u8, tool.name(), "schedule")) {
                 const schedule_tool: *tools_mod.schedule.ScheduleTool = @ptrCast(@alignCast(tool.ptr));
-                schedule_tool.setContext(channel, account_id, chat_id);
+                schedule_tool.setContext(channel, account_id, chat_id, notification_session_id);
             }
         }
     }
@@ -1547,7 +1555,7 @@ pub const SessionManager = struct {
         // Set conversation context for this turn.
         session.agent.conversation_context = conversation_context;
         defer session.agent.conversation_context = null;
-        setTurnToolContext(session.agent.tools, session_key, conversation_context);
+        setTurnToolContext(session.agent.tools, session_key, conversation_context, self.config);
 
         const prev_stream_callback = session.agent.stream_callback;
         const prev_stream_ctx = session.agent.stream_ctx;

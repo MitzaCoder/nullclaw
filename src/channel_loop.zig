@@ -46,7 +46,8 @@ fn setScheduleToolContext(
     for (tools) |tool| {
         if (std.mem.eql(u8, tool.name(), "schedule")) {
             const schedule_tool: *tools_mod.schedule.ScheduleTool = @ptrCast(@alignCast(tool.ptr));
-            schedule_tool.setContext(channel, account_id, chat_id);
+            // Push-based channels use stable chat IDs; no notification override needed.
+            schedule_tool.setContext(channel, account_id, chat_id, null);
             break;
         }
     }

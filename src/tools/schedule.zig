@@ -10,6 +10,7 @@ const loadScheduler = @import("cron_add.zig").loadScheduler;
 threadlocal var tls_schedule_channel: ?[]const u8 = null;
 threadlocal var tls_schedule_account_id: ?[]const u8 = null;
 threadlocal var tls_schedule_chat_id: ?[]const u8 = null;
+threadlocal var tls_notification_session_id: ?[]const u8 = null;
 
 /// Schedule tool — lets the agent manage recurring and one-shot scheduled tasks.
 /// Delegates to the CronScheduler from the cron module for persistent job management.
@@ -23,11 +24,12 @@ pub const ScheduleTool = struct {
     const vtable = root.ToolVTable(@This());
 
     /// Set the context for the current turn (called before agent.turn).
-    pub fn setContext(self: *ScheduleTool, channel: ?[]const u8, account_id: ?[]const u8, chat_id: ?[]const u8) void {
+    pub fn setContext(self: *ScheduleTool, channel: ?[]const u8, account_id: ?[]const u8, chat_id: ?[]const u8, notification_session_id: ?[]const u8) void {
         _ = self;
         tls_schedule_channel = channel;
         tls_schedule_account_id = account_id;
         tls_schedule_chat_id = chat_id;
+        tls_notification_session_id = notification_session_id;
     }
 
     pub fn tool(self: *ScheduleTool) Tool {
@@ -47,9 +49,16 @@ pub const ScheduleTool = struct {
         const explicit_chat_id = root.getString(args, "chat_id");
 
         // Prefer explicit args; otherwise use per-thread context injected by channel_loop.
-        const chat_id = explicit_chat_id orelse tls_schedule_chat_id;
         const delivery_channel = explicit_channel orelse tls_schedule_channel orelse "telegram";
         const delivery_account_id = explicit_account_id orelse tls_schedule_account_id;
+
+        // For web channel, use the stable notification session ID so cron
+        // delivery works regardless of which ephemeral chat created the job.
+        const chat_id = explicit_chat_id orelse
+            if (std.mem.eql(u8, delivery_channel, "web") and tls_notification_session_id != null)
+                tls_notification_session_id
+            else
+                tls_schedule_chat_id;
 
         if (explicit_channel) |channel| {
             if (explicit_chat_id == null and tls_schedule_chat_id != null) {
@@ -304,8 +313,8 @@ test "schedule create with expression" {
 
 test "schedule create rejects cross-channel override without explicit chat_id" {
     var st = ScheduleTool{};
-    st.setContext("telegram", "main", "chat-123");
-    defer st.setContext(null, null, null);
+    st.setContext("telegram", "main", "chat-123", null);
+    defer st.setContext(null, null, null, null);
 
     const t = st.tool();
     const parsed = try root.parseTestArgs("{\"action\": \"create\", \"expression\": \"*/5 * * * *\", \"command\": \"echo hello\", \"channel\": \"signal\"}");
@@ -482,4 +491,62 @@ test "schedule resume requires id" {
     defer parsed.deinit();
     const result = try t.execute(std.testing.allocator, parsed.value.object);
     try std.testing.expect(!result.success);
+}
+
+test "web channel uses notification_session_id for delivery" {
+    // When channel is "web" and notification_session_id is set,
+    // created jobs should use it as delivery target instead of the
+    // ephemeral chat UUID.
+    var st = ScheduleTool{};
+    st.setContext("web", "default", "ephemeral-uuid-1234", "notifications");
+    defer st.setContext(null, null, null, null);
+
+    const t = st.tool();
+    const parsed = try root.parseTestArgs("{\"action\": \"create\", \"expression\": \"* * * * *\", \"command\": \"echo reminder\"}");
+    defer parsed.deinit();
+    const result = try t.execute(std.testing.allocator, parsed.value.object);
+    defer if (result.output.len > 0) std.testing.allocator.free(result.output);
+    defer if (result.error_msg) |e| std.testing.allocator.free(e);
+
+    if (result.success) {
+        // Verify by loading the scheduler and checking the job's delivery config
+        var scheduler = loadScheduler(std.testing.allocator) catch return;
+        defer scheduler.deinit();
+
+        const jobs = scheduler.listJobs();
+        // Find the job we just created (last one)
+        if (jobs.len > 0) {
+            const job = jobs[jobs.len - 1];
+            try std.testing.expectEqualStrings("web", job.delivery.channel.?);
+            // Must be "notifications", not "ephemeral-uuid-1234"
+            try std.testing.expectEqualStrings("notifications", job.delivery.to.?);
+        }
+    }
+}
+
+test "telegram channel ignores notification_session_id" {
+    // Push-based channels should use the actual chat_id, not a
+    // notification override.
+    var st = ScheduleTool{};
+    st.setContext("telegram", "main", "tg-chat-456", null);
+    defer st.setContext(null, null, null, null);
+
+    const t = st.tool();
+    const parsed = try root.parseTestArgs("{\"action\": \"create\", \"expression\": \"* * * * *\", \"command\": \"echo hello\"}");
+    defer parsed.deinit();
+    const result = try t.execute(std.testing.allocator, parsed.value.object);
+    defer if (result.output.len > 0) std.testing.allocator.free(result.output);
+    defer if (result.error_msg) |e| std.testing.allocator.free(e);
+
+    if (result.success) {
+        var scheduler = loadScheduler(std.testing.allocator) catch return;
+        defer scheduler.deinit();
+
+        const jobs = scheduler.listJobs();
+        if (jobs.len > 0) {
+            const job = jobs[jobs.len - 1];
+            try std.testing.expectEqualStrings("telegram", job.delivery.channel.?);
+            try std.testing.expectEqualStrings("tg-chat-456", job.delivery.to.?);
+        }
+    }
 }
