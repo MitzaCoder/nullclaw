@@ -1,8 +1,9 @@
 //! REST API handlers for nullclaw gateway.
 //!
-//! Provides /api/memory and /api/sessions endpoints, mirroring ZeroClaw's
-//! REST API surface. All handlers are pure functions that take inputs and
-//! return status + body strings, making them testable without a live HTTP server.
+//! Provides /api/memory, /api/sessions, and /api/cron endpoints, mirroring
+//! ZeroClaw's REST API surface. All handlers are pure functions that take
+//! inputs and return status + body strings, making them testable without a
+//! live HTTP server.
 
 const std = @import("std");
 const gateway = @import("gateway.zig");
@@ -13,6 +14,9 @@ const MemoryEntry = memory_mod.MemoryEntry;
 const SessionStore = memory_mod.SessionStore;
 const SessionInfo = memory_mod.SessionInfo;
 const DetailedMessageEntry = memory_mod.DetailedMessageEntry;
+const cron_mod = @import("cron.zig");
+const CronScheduler = cron_mod.CronScheduler;
+const CronJob = cron_mod.CronJob;
 
 /// Result returned by API handlers.
 pub const ApiResult = struct {
@@ -282,6 +286,202 @@ pub fn handleSessionMessages(
     w.print("],\"total\":{d},\"limit\":{d},\"offset\":{d}}}", .{ total, limit, offset }) catch return oomResult();
 
     return .{ .status = "200 OK", .body = buf.toOwnedSlice(allocator) catch return oomResult() };
+}
+
+// ── Cron API ───────────────────────────────────────────────────────
+
+/// GET /api/cron — list all scheduled cron jobs.
+///
+/// Query parameters:
+///   - limit: max jobs to return (default 50, max 100)
+///   - status: filter by status ("enabled", "paused") — optional
+pub fn handleCronList(
+    allocator: std.mem.Allocator,
+    query_string: ?[]const u8,
+) ApiResult {
+    var scheduler = loadSchedulerForApi(allocator) orelse return .{
+        .status = "200 OK",
+        .body = "{\"jobs\":[],\"count\":0}",
+    };
+    defer scheduler.deinit();
+
+    const params = QueryParams.parse(query_string);
+    const limit_raw = params.getInt("limit") orelse 50;
+    const limit: usize = if (limit_raw > 0 and limit_raw <= 100) @intCast(limit_raw) else 50;
+    const status_filter = params.get("status");
+
+    const jobs = scheduler.listJobs();
+
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    const w = buf.writer(allocator);
+
+    w.writeAll("{\"jobs\":[") catch return oomResult();
+
+    var written: usize = 0;
+    for (jobs) |job| {
+        if (written >= limit) break;
+
+        // Apply status filter
+        if (status_filter) |sf| {
+            const is_paused = job.paused or !job.enabled;
+            if (std.mem.eql(u8, sf, "enabled") and is_paused) continue;
+            if (std.mem.eql(u8, sf, "paused") and !is_paused) continue;
+        }
+
+        if (written > 0) w.writeAll(",") catch return oomResult();
+        formatCronJobJson(w, job) catch return oomResult();
+        written += 1;
+    }
+
+    w.print("],\"count\":{d}}}", .{written}) catch return oomResult();
+
+    return .{ .status = "200 OK", .body = buf.toOwnedSlice(allocator) catch return oomResult() };
+}
+
+/// GET /api/cron/:id — get a single cron job by ID.
+pub fn handleCronGet(
+    allocator: std.mem.Allocator,
+    id: []const u8,
+) ApiResult {
+    var scheduler = loadSchedulerForApi(allocator) orelse return .{
+        .status = "404 Not Found",
+        .body = "{\"error\":\"job not found\"}",
+    };
+    defer scheduler.deinit();
+
+    const job = scheduler.getJob(id) orelse return .{
+        .status = "404 Not Found",
+        .body = "{\"error\":\"job not found\"}",
+    };
+
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    const w = buf.writer(allocator);
+
+    formatCronJobJson(w, job.*) catch return oomResult();
+
+    return .{ .status = "200 OK", .body = buf.toOwnedSlice(allocator) catch return oomResult() };
+}
+
+/// GET /api/cron/:id/runs — list recent runs for a cron job.
+///
+/// Query parameters:
+///   - limit: max runs to return (default 20, max 100)
+pub fn handleCronRuns(
+    allocator: std.mem.Allocator,
+    id: []const u8,
+    query_string: ?[]const u8,
+) ApiResult {
+    var scheduler = loadSchedulerForApi(allocator) orelse return .{
+        .status = "404 Not Found",
+        .body = "{\"error\":\"job not found\"}",
+    };
+    defer scheduler.deinit();
+
+    // Verify the job exists
+    _ = scheduler.getJob(id) orelse return .{
+        .status = "404 Not Found",
+        .body = "{\"error\":\"job not found\"}",
+    };
+
+    const params = QueryParams.parse(query_string);
+    const limit_raw = params.getInt("limit") orelse 20;
+    const limit: usize = if (limit_raw > 0 and limit_raw <= 100) @intCast(limit_raw) else 20;
+
+    const runs = scheduler.listRuns(allocator, id, limit) catch {
+        return .{ .status = "500 Internal Server Error", .body = "{\"error\":\"failed to list runs\"}" };
+    };
+    defer allocator.free(runs);
+
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    const w = buf.writer(allocator);
+
+    w.writeAll("{\"runs\":[") catch return oomResult();
+
+    for (runs, 0..) |run, i| {
+        if (i > 0) w.writeAll(",") catch return oomResult();
+        w.print("{{\"id\":{d},\"job_id\":", .{run.id}) catch return oomResult();
+        writeJsonString(w, run.job_id) catch return oomResult();
+        w.print(",\"started_at\":{d},\"finished_at\":{d},\"status\":", .{ run.started_at_s, run.finished_at_s }) catch return oomResult();
+        writeJsonString(w, run.status) catch return oomResult();
+        if (run.output) |output| {
+            w.writeAll(",\"output\":") catch return oomResult();
+            writeJsonString(w, output) catch return oomResult();
+        } else {
+            w.writeAll(",\"output\":null") catch return oomResult();
+        }
+        if (run.duration_ms) |dur| {
+            w.print(",\"duration_ms\":{d}}}", .{dur}) catch return oomResult();
+        } else {
+            w.writeAll(",\"duration_ms\":null}") catch return oomResult();
+        }
+    }
+
+    w.print("],\"count\":{d}}}", .{runs.len}) catch return oomResult();
+
+    return .{ .status = "200 OK", .body = buf.toOwnedSlice(allocator) catch return oomResult() };
+}
+
+fn formatCronJobJson(w: anytype, job: CronJob) !void {
+    try w.writeAll("{\"id\":");
+    try writeJsonString(w, job.id);
+    try w.writeAll(",\"expression\":");
+    try writeJsonString(w, job.expression);
+    try w.writeAll(",\"command\":");
+    try writeJsonString(w, job.command);
+    try w.print(",\"next_run\":{d}", .{job.next_run_secs});
+    if (job.last_run_secs) |lr| {
+        try w.print(",\"last_run\":{d}", .{lr});
+    } else {
+        try w.writeAll(",\"last_run\":null");
+    }
+    if (job.last_status) |ls| {
+        try w.writeAll(",\"last_status\":");
+        try writeJsonString(w, ls);
+    } else {
+        try w.writeAll(",\"last_status\":null");
+    }
+    try w.print(",\"enabled\":{s}", .{if (job.enabled and !job.paused) "true" else "false"});
+    try w.print(",\"one_shot\":{s}", .{if (job.one_shot) "true" else "false"});
+    try w.writeAll(",\"type\":");
+    try writeJsonString(w, job.job_type.asStr());
+    try w.writeAll(",\"session_target\":");
+    try writeJsonString(w, job.session_target.asStr());
+    if (job.name) |name| {
+        try w.writeAll(",\"name\":");
+        try writeJsonString(w, name);
+    } else {
+        try w.writeAll(",\"name\":null");
+    }
+    if (job.prompt) |prompt| {
+        try w.writeAll(",\"prompt\":");
+        try writeJsonString(w, prompt);
+    } else {
+        try w.writeAll(",\"prompt\":null");
+    }
+    if (job.model) |model| {
+        try w.writeAll(",\"model\":");
+        try writeJsonString(w, model);
+    } else {
+        try w.writeAll(",\"model\":null");
+    }
+    try w.print(",\"created_at\":{d}", .{job.created_at_s});
+    if (job.last_output) |lo| {
+        try w.writeAll(",\"last_output\":");
+        try writeJsonString(w, lo);
+    } else {
+        try w.writeAll(",\"last_output\":null");
+    }
+    try w.writeByte('}');
+}
+
+/// Load the CronScheduler from persisted state, returning null on failure.
+fn loadSchedulerForApi(allocator: std.mem.Allocator) ?CronScheduler {
+    var scheduler = CronScheduler.init(allocator, 1024, true);
+    cron_mod.loadJobs(&scheduler) catch return null;
+    return scheduler;
 }
 
 // ── Helpers ────────────────────────────────────────────────────────
@@ -624,4 +824,88 @@ test "writeJsonString escapes special characters" {
 
     try writeJsonString(w, "hello \"world\"\nnewline");
     try std.testing.expectEqualStrings("\"hello \\\"world\\\"\\nnewline\"", buf.items);
+}
+
+// ── Cron API Tests ─────────────────────────────────────────────────
+
+test "handleCronList returns empty list when no cron.json exists" {
+    const result = handleCronList(std.testing.allocator, null);
+    // Should return 200 with empty jobs array (loadScheduler returns null or empty)
+    try std.testing.expectEqualStrings("200 OK", result.status);
+    try std.testing.expect(std.mem.indexOf(u8, result.body, "\"jobs\":[") != null);
+}
+
+test "handleCronGet returns 404 for nonexistent job" {
+    const result = handleCronGet(std.testing.allocator, "nonexistent");
+    try std.testing.expectEqualStrings("404 Not Found", result.status);
+    try std.testing.expect(std.mem.indexOf(u8, result.body, "not found") != null);
+}
+
+test "handleCronRuns returns 404 for nonexistent job" {
+    const result = handleCronRuns(std.testing.allocator, "nonexistent", null);
+    try std.testing.expectEqualStrings("404 Not Found", result.status);
+    try std.testing.expect(std.mem.indexOf(u8, result.body, "not found") != null);
+}
+
+test "formatCronJobJson produces valid JSON fields" {
+    const job = CronJob{
+        .id = "test-id",
+        .expression = "*/5 * * * *",
+        .command = "echo hello",
+        .next_run_secs = 1700000000,
+        .enabled = true,
+        .paused = false,
+        .job_type = .shell,
+        .session_target = .isolated,
+        .created_at_s = 1699999000,
+    };
+
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(std.testing.allocator);
+    const w = buf.writer(std.testing.allocator);
+    try formatCronJobJson(w, job);
+
+    const output = buf.items;
+    try std.testing.expect(std.mem.indexOf(u8, output, "\"id\":\"test-id\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "\"expression\":\"*/5 * * * *\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "\"command\":\"echo hello\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "\"enabled\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "\"type\":\"shell\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "\"last_run\":null") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "\"last_status\":null") != null);
+}
+
+test "formatCronJobJson includes optional fields when set" {
+    const job = CronJob{
+        .id = "agent-job",
+        .expression = "0 9 * * *",
+        .command = "summarize news",
+        .next_run_secs = 1700000000,
+        .last_run_secs = 1699990000,
+        .last_status = "ok",
+        .enabled = true,
+        .paused = false,
+        .job_type = .agent,
+        .session_target = .main,
+        .name = "Daily Summary",
+        .prompt = "Summarize today's news",
+        .model = "gpt-4",
+        .created_at_s = 1699900000,
+        .last_output = "All good",
+    };
+
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(std.testing.allocator);
+    const w = buf.writer(std.testing.allocator);
+    try formatCronJobJson(w, job);
+
+    const output = buf.items;
+    try std.testing.expect(std.mem.indexOf(u8, output, "\"type\":\"agent\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "\"session_target\":\"main\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "\"name\":\"Daily Summary\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "\"prompt\":\"Summarize today") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "\"model\":\"gpt-4\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "\"last_output\":\"All good\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "\"last_run\":1699990000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "\"last_status\":\"ok\"") != null);
 }

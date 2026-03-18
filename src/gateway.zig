@@ -6,7 +6,7 @@
 //!   - Body size limits (64KB max)
 //!   - Request timeouts (30s)
 //!   - Bearer token authentication (PairingGuard)
-//!   - Endpoints: /health, /ready, /pair, /webhook, /a2a, /.well-known/agent-card.json, /whatsapp, /telegram, /line, /lark, /qq, /max, /slack/events, /api/messages (Teams)
+//!   - Endpoints: /health, /ready, /pair, /webhook, /a2a, /.well-known/agent-card.json, /whatsapp, /telegram, /line, /lark, /qq, /max, /slack/events, /api/messages (Teams), /api/cron
 //!
 //! Uses std.http.Server (built-in, no external deps).
 
@@ -4310,6 +4310,41 @@ pub fn run(allocator: std.mem.Allocator, host: []const u8, port: u16, config_ptr
                 if (std.mem.eql(u8, method_str, "GET") and session_id.len > 0) {
                     const query_string = if (std.mem.indexOfScalar(u8, target, '?')) |qi| target[qi + 1 ..] else null;
                     const api_result = api_mod.handleSessionMessages(req_allocator, store_opt, session_id, query_string);
+                    response_status = api_result.status;
+                    response_body = api_result.body;
+                } else {
+                    response_status = "405 Method Not Allowed";
+                    response_body = "{\"error\":\"method not allowed\"}";
+                }
+            } else if (std.mem.eql(u8, base_path, "/api/cron")) {
+                // GET /api/cron — list all cron jobs
+                if (std.mem.eql(u8, method_str, "GET")) {
+                    const query_string = if (std.mem.indexOfScalar(u8, target, '?')) |qi| target[qi + 1 ..] else null;
+                    const api_result = api_mod.handleCronList(req_allocator, query_string);
+                    response_status = api_result.status;
+                    response_body = api_result.body;
+                } else {
+                    response_status = "405 Method Not Allowed";
+                    response_body = "{\"error\":\"method not allowed\"}";
+                }
+            } else if (std.mem.endsWith(u8, base_path, "/runs") and std.mem.startsWith(u8, base_path, "/api/cron/")) {
+                // GET /api/cron/:id/runs — list runs for a cron job
+                const after_prefix = base_path["/api/cron/".len..];
+                const job_id = after_prefix[0 .. after_prefix.len - "/runs".len];
+                if (std.mem.eql(u8, method_str, "GET") and job_id.len > 0) {
+                    const query_string = if (std.mem.indexOfScalar(u8, target, '?')) |qi| target[qi + 1 ..] else null;
+                    const api_result = api_mod.handleCronRuns(req_allocator, job_id, query_string);
+                    response_status = api_result.status;
+                    response_body = api_result.body;
+                } else {
+                    response_status = "405 Method Not Allowed";
+                    response_body = "{\"error\":\"method not allowed\"}";
+                }
+            } else if (std.mem.startsWith(u8, base_path, "/api/cron/")) {
+                // GET /api/cron/:id — get a single cron job
+                const job_id = base_path["/api/cron/".len..];
+                if (std.mem.eql(u8, method_str, "GET") and job_id.len > 0) {
+                    const api_result = api_mod.handleCronGet(req_allocator, job_id);
                     response_status = api_result.status;
                     response_body = api_result.body;
                 } else {
