@@ -55,6 +55,7 @@ pub const a2a = @import("a2a.zig");
 // Phase 4: Extensions
 pub const security = @import("security/root.zig");
 pub const cron = @import("cron.zig");
+pub const cron_runs_db = @import("cron_runs_db.zig");
 pub const health = @import("health.zig");
 pub const skills = @import("skills.zig");
 pub const tools = @import("tools/root.zig");

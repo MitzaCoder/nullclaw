@@ -406,6 +406,10 @@ pub const CronScheduler = struct {
     allocator: std.mem.Allocator,
     shell_cwd: ?[]const u8 = null,
     agent_timeout_secs: u64 = 0,
+    /// Optional callback invoked after each job execution to persist the run.
+    /// The daemon sets this to write to SQLite; if null, runs are only kept in memory.
+    record_run_fn: ?*const fn (ctx: *anyopaque, job_id: []const u8, started_at_s: i64, finished_at_s: i64, status: []const u8, output: ?[]const u8) void = null,
+    record_run_ctx: ?*anyopaque = null,
 
     pub fn init(allocator: std.mem.Allocator, max_tasks: usize, enabled: bool) CronScheduler {
         return .{
@@ -416,6 +420,19 @@ pub const CronScheduler = struct {
             .shell_cwd = null,
             .agent_timeout_secs = 0,
         };
+    }
+
+    /// Set a callback for persisting run records (e.g. to SQLite).
+    pub fn setRecordRunCallback(self: *CronScheduler, ctx: *anyopaque, func: *const fn (ctx: *anyopaque, job_id: []const u8, started_at_s: i64, finished_at_s: i64, status: []const u8, output: ?[]const u8) void) void {
+        self.record_run_ctx = ctx;
+        self.record_run_fn = func;
+    }
+
+    /// Record a run via the callback (if set) and in-memory list.
+    fn recordRun(self: *CronScheduler, job_id: []const u8, started_at_s: i64, finished_at_s: i64, status: []const u8, output: ?[]const u8) void {
+        if (self.record_run_fn) |func| {
+            func(self.record_run_ctx.?, job_id, started_at_s, finished_at_s, status, output);
+        }
     }
 
     pub fn setShellCwd(self: *CronScheduler, cwd: []const u8) void {
@@ -791,6 +808,7 @@ pub const CronScheduler = struct {
                         job.last_status = "error";
                         job.last_run_secs = now;
                         job.last_output = null;
+                        self.recordRun(job.id, now, now, "error", null);
                         // Deliver error notification
                         if (out_bus) |b| {
                             _ = deliverResult(self.allocator, job.delivery, "cron job failed to start", false, b) catch {};
@@ -803,6 +821,7 @@ pub const CronScheduler = struct {
                         .Exited => |code| code == 0,
                         else => false,
                     };
+                    const finished_at = std.time.timestamp();
                     job.last_run_secs = now;
                     job.last_status = if (success) "ok" else "error";
 
@@ -812,6 +831,8 @@ pub const CronScheduler = struct {
                         self.allocator.free(result.stdout);
                         break :blk null;
                     };
+
+                    self.recordRun(job.id, now, finished_at, job.last_status.?, job.last_output);
 
                     if (out_bus) |b| {
                         const output = job.last_output orelse "";
@@ -828,6 +849,8 @@ pub const CronScheduler = struct {
                         if (job.last_output) |old| self.allocator.free(old);
                         job.last_output = self.allocator.dupe(u8, agent_output) catch null;
 
+                        self.recordRun(job.id, now, now, "ok", job.last_output);
+
                         if (out_bus) |b| {
                             _ = deliverResult(self.allocator, job.delivery, agent_output, true, b) catch {};
                         }
@@ -838,12 +861,14 @@ pub const CronScheduler = struct {
                             job.last_status = "error";
                             if (job.last_output) |old| self.allocator.free(old);
                             job.last_output = null;
+                            self.recordRun(job.id, now, std.time.timestamp(), "error", null);
                             if (out_bus) |b| {
                                 _ = deliverResult(self.allocator, job.delivery, "agent job execution failed", false, b) catch {};
                             }
                             continue;
                         };
 
+                        const agent_finished_at = std.time.timestamp();
                         job.last_run_secs = now;
                         job.last_status = if (exec_result.success) "ok" else "error";
                         if (job.last_output) |old| self.allocator.free(old);
@@ -855,6 +880,8 @@ pub const CronScheduler = struct {
                             self.allocator.free(exec_result.output);
                             break :blk null;
                         };
+
+                        self.recordRun(job.id, now, agent_finished_at, job.last_status.?, job.last_output);
                     }
                 },
             }
@@ -2985,4 +3012,35 @@ test "tick reschedules anchored recurring job using cron expression" {
 
     _ = scheduler.tick(3480, null);
     try std.testing.expectEqual(@as(i64, 4080), scheduler.jobs.items[0].next_run_secs);
+}
+
+test "tick invokes recordRun callback" {
+    const allocator = std.testing.allocator;
+
+    const Ctx = struct {
+        call_count: usize = 0,
+        last_job_id: ?[]const u8 = null,
+        last_status: ?[]const u8 = null,
+
+        fn callback(ctx_ptr: *anyopaque, job_id: []const u8, _: i64, _: i64, status: []const u8, _: ?[]const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            self.call_count += 1;
+            self.last_job_id = job_id;
+            self.last_status = status;
+        }
+    };
+
+    var ctx = Ctx{};
+    var scheduler = CronScheduler.init(allocator, 10, true);
+    defer scheduler.deinit();
+    scheduler.setRecordRunCallback(@ptrCast(&ctx), &Ctx.callback);
+
+    _ = try scheduler.addJob("* * * * *", "echo hello");
+    scheduler.jobs.items[0].next_run_secs = 0;
+
+    _ = scheduler.tick(100, null);
+
+    try std.testing.expectEqual(@as(usize, 1), ctx.call_count);
+    try std.testing.expectEqualStrings(scheduler.jobs.items[0].id, ctx.last_job_id.?);
+    try std.testing.expectEqualStrings("ok", ctx.last_status.?);
 }

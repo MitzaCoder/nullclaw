@@ -14,9 +14,11 @@ const MemoryEntry = memory_mod.MemoryEntry;
 const SessionStore = memory_mod.SessionStore;
 const SessionInfo = memory_mod.SessionInfo;
 const DetailedMessageEntry = memory_mod.DetailedMessageEntry;
+const build_options = @import("build_options");
 const cron_mod = @import("cron.zig");
 const CronScheduler = cron_mod.CronScheduler;
 const CronJob = cron_mod.CronJob;
+const cron_runs_db = @import("cron_runs_db.zig");
 
 /// Result returned by API handlers.
 pub const ApiResult = struct {
@@ -373,13 +375,13 @@ pub fn handleCronRuns(
     id: []const u8,
     query_string: ?[]const u8,
 ) ApiResult {
+    // Verify the job exists by loading the scheduler (jobs only).
     var scheduler = loadSchedulerForApi(allocator) orelse return .{
         .status = "404 Not Found",
         .body = "{\"error\":\"job not found\"}",
     };
     defer scheduler.deinit();
 
-    // Verify the job exists
     _ = scheduler.getJob(id) orelse return .{
         .status = "404 Not Found",
         .body = "{\"error\":\"job not found\"}",
@@ -389,10 +391,20 @@ pub fn handleCronRuns(
     const limit_raw = params.getInt("limit") orelse 20;
     const limit: usize = if (limit_raw > 0 and limit_raw <= 100) @intCast(limit_raw) else 20;
 
-    const runs = scheduler.listRuns(allocator, id, limit) catch {
+    // Read runs from SQLite database (shared with the daemon).
+    if (comptime !build_options.enable_sqlite) {
+        return .{ .status = "200 OK", .body = "{\"runs\":[],\"count\":0}" };
+    }
+
+    const db = cron_runs_db.openDb(allocator) catch {
+        return .{ .status = "500 Internal Server Error", .body = "{\"error\":\"failed to open runs database\"}" };
+    };
+    defer cron_runs_db.closeDb(db);
+
+    const runs = cron_runs_db.listRuns(allocator, db, id, limit) catch {
         return .{ .status = "500 Internal Server Error", .body = "{\"error\":\"failed to list runs\"}" };
     };
-    defer allocator.free(runs);
+    defer cron_runs_db.freeRuns(allocator, runs);
 
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(allocator);

@@ -1,10 +1,12 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const root = @import("root.zig");
 const Tool = root.Tool;
 const ToolResult = root.ToolResult;
 const JsonObjectMap = root.JsonObjectMap;
 const cron = @import("../cron.zig");
 const CronScheduler = cron.CronScheduler;
+const cron_runs_db = @import("../cron_runs_db.zig");
 const loadScheduler = @import("cron_add.zig").loadScheduler;
 
 /// Cron runs tool — shows execution history for a cron job.
@@ -44,10 +46,20 @@ pub const CronRunsTool = struct {
             return ToolResult{ .success = false, .output = "", .error_msg = msg };
         };
 
-        const runs = scheduler.listRuns(allocator, job_id, limit) catch {
-            return ToolResult.fail("Failed to load run history");
+        // Read runs from SQLite database.
+        const runs = blk: {
+            if (comptime !build_options.enable_sqlite) {
+                break :blk @as([]cron.CronRun, &.{});
+            }
+            const db = cron_runs_db.openDb(allocator) catch {
+                return ToolResult.fail("Failed to open run history database");
+            };
+            defer cron_runs_db.closeDb(db);
+            break :blk cron_runs_db.listRuns(allocator, db, job_id, limit) catch {
+                return ToolResult.fail("Failed to load run history");
+            };
         };
-        defer allocator.free(runs);
+        defer if (comptime build_options.enable_sqlite) cron_runs_db.freeRuns(allocator, runs);
 
         if (runs.len == 0) {
             const msg = try std.fmt.allocPrint(allocator, "No run history for job {s}. Use 'cron run {s}' to execute manually.", .{ job_id, job_id });

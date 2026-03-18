@@ -7,10 +7,12 @@
 //!   - Ctrl+C graceful shutdown
 
 const std = @import("std");
+const build_options = @import("build_options");
 const health = @import("health.zig");
 const Config = @import("config.zig").Config;
 const CronScheduler = @import("cron.zig").CronScheduler;
 const cron = @import("cron.zig");
+const cron_runs_db = @import("cron_runs_db.zig");
 const bus_mod = @import("bus.zig");
 const channels_mod = @import("channels/root.zig");
 const dispatch = @import("channels/dispatch.zig");
@@ -405,6 +407,21 @@ fn schedulerThread(allocator: std.mem.Allocator, config: *const Config, state: *
     scheduler.setShellCwd(config.workspace_dir);
     scheduler.setAgentTimeoutSecs(config.scheduler.agent_timeout_secs);
     defer scheduler.deinit();
+
+    // Open SQLite database for persisting cron run history.
+    const runs_db = if (comptime build_options.enable_sqlite)
+        cron_runs_db.openDb(allocator) catch |err| blk: {
+            log.warn("failed to open cron runs database: {}; run history will not be persisted", .{err});
+            break :blk null;
+        }
+    else
+        null;
+    defer if (runs_db) |db| cron_runs_db.closeDb(db);
+
+    if (runs_db) |db| {
+        scheduler.setRecordRunCallback(@ptrCast(db), &cron_runs_db.recordRunCallback);
+    }
+
     var before_tick: std.StringHashMapUnmanaged(SchedulerJobSnapshot) = .empty;
     defer {
         clearSchedulerSnapshot(allocator, &before_tick);
